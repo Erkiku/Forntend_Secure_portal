@@ -5,20 +5,25 @@ import Link from 'next/link';
 import MonacoEditor from '@monaco-editor/react';
 import {
   ArrowLeft,
+  ArrowRight,
   Bot,
   ChevronRight,
   Columns2,
+  Command,
   Database,
   Download,
   FileCode2,
   GitBranch,
   Lock,
   PanelBottom,
+  PanelLeft,
+  PanelRight,
   Play,
   RefreshCw,
   Save,
   Search,
   Settings,
+  SplitSquareHorizontal,
   Square,
   User,
   X,
@@ -26,12 +31,20 @@ import {
 import { ServerCountdown, apiFetch, downloadApiFile } from '@/components/shared';
 import { Badge, ConfirmDialog } from '@/components/ui';
 import { AIAgentSidebar } from './ide/AIAgentSidebar';
-import { ExplorerSidebar } from './ide/ExplorerSidebar';
+import {
+  CommandCenterModal,
+  DEFAULT_IDE_SETTINGS,
+  IdeSettingsModal,
+  type IdeEditorSettings,
+  type PaletteCommand,
+} from './ide/CommandCenterModal';
+import { ExplorerSidebar, type TimelineEntry } from './ide/ExplorerSidebar';
 import { FileTypeBadge, extractOutlineSymbols } from './ide/file-icons';
 import {
   TerminalPanel,
   type BottomTab,
   type OutputRunEntry,
+  type ProblemMarker,
   type TerminalEntry,
   type TerminalProfile,
   type TerminalRuntimeInfo,
@@ -150,12 +163,23 @@ export function CloudIDE({
   } | null>(null);
   const [openTabs, setOpenTabs] = useState<OpenTab[]>([]);
   const [activePath, setActivePath] = useState<string | null>(null);
+  const [splitPath, setSplitPath] = useState<string | null>(null);
   const [cursorPos, setCursorPos] = useState({ line: 1, column: 1 });
   const [saving, setSaving] = useState(false);
   const initialPrefetchDoneRef = useRef(false);
 
-  // Search state
+  // RSCode Command Center, Settings, Problems, History & Timeline
+  const [commandCenterMode, setCommandCenterMode] = useState<'files' | 'commands' | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
+  const [ideSettings, setIdeSettings] = useState<IdeEditorSettings>(DEFAULT_IDE_SETTINGS);
+  const [problemsByFile, setProblemsByFile] = useState<Record<string, ProblemMarker[]>>({});
+  const [navHistory, setNavHistory] = useState<string[]>([]);
+  const [navIndex, setNavIndex] = useState(-1);
+  const [timelineEntries, setTimelineEntries] = useState<TimelineEntry[]>([]);
+
+  // Search & Replace state
   const [searchQuery, setSearchQuery] = useState('');
+  const [replaceQuery, setReplaceQuery] = useState('');
   const [searchMatches, setSearchMatches] = useState<
     Array<{ path: string; line: number; preview: string }>
   >([]);
@@ -208,6 +232,11 @@ export function CloudIDE({
     [openTabs, activePath]
   );
 
+  const splitTab = useMemo(
+    () => (splitPath ? openTabs.find((t) => t.path === splitPath) ?? null : null),
+    [openTabs, splitPath]
+  );
+
   const dirtyPaths = useMemo(
     () => new Set(openTabs.filter((t) => t.content !== t.savedContent).map((t) => t.path)),
     [openTabs]
@@ -221,7 +250,53 @@ export function CloudIDE({
     [activeTab]
   );
 
+  const allProblems = useMemo(
+    () => Object.values(problemsByFile).flat(),
+    [problemsByFile]
+  );
+  const errorCount = useMemo(
+    () => allProblems.filter((p) => p.severity === 'error').length,
+    [allProblems]
+  );
+  const warningCount = useMemo(
+    () => allProblems.filter((p) => p.severity === 'warning').length,
+    [allProblems]
+  );
+
   const isReadOnly = workspace.is_read_only || workspace.status !== 'running';
+
+  const pushTimeline = useCallback((label: string, detail: string) => {
+    const now = new Date().toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit',
+    });
+    setTimelineEntries((prev) => [
+      { id: `${Date.now()}-${Math.random()}`, label, detail, timestamp: now },
+      ...prev.slice(0, 29),
+    ]);
+  }, []);
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem('rscode_ide_settings');
+      if (saved) {
+        const parsed = JSON.parse(saved) as Partial<IdeEditorSettings>;
+        setIdeSettings({ ...DEFAULT_IDE_SETTINGS, ...parsed });
+      }
+    } catch {
+      // ignore invalid storage
+    }
+  }, []);
+
+  const updateIdeSettings = useCallback((next: IdeEditorSettings) => {
+    setIdeSettings(next);
+    try {
+      window.localStorage.setItem('rscode_ide_settings', JSON.stringify(next));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, []);
 
   const loadAIAgentState = useCallback(async () => {
     try {
@@ -242,52 +317,67 @@ export function CloudIDE({
     }
   }, []);
 
-  const openFile = useCallback(async (filePath: string) => {
-    const cached = fileCacheRef.current.get(filePath);
-    if (cached) {
-      setOpenTabs((prev) =>
-        prev.some((t) => t.path === cached.path)
-          ? prev
-          : [
-              ...prev,
-              {
-                path: cached.path,
-                content: cached.content,
-                savedContent: cached.content,
-                hash: cached.hash,
-                language: cached.language,
-              },
-            ]
-      );
-      setActivePath(cached.path);
-      return;
-    }
+  const recordHistoryVisit = useCallback((filePath: string) => {
+    setNavHistory((prev) => {
+      if (prev[navIndex] === filePath) return prev;
+      const truncated = prev.slice(0, navIndex + 1);
+      const next = [...truncated, filePath].slice(-30);
+      setNavIndex(next.length - 1);
+      return next;
+    });
+  }, [navIndex]);
 
-    try {
-      const res = await apiFetch<{ file: WorkspaceFileContent }>(
-        `/api/workspaces/files?path=${encodeURIComponent(filePath)}`
-      );
-      fileCacheRef.current.set(res.file.path, res.file);
-      setOpenTabs((prev) =>
-        prev.some((t) => t.path === res.file.path)
-          ? prev
-          : [
-              ...prev,
-              {
-                path: res.file.path,
-                content: res.file.content,
-                savedContent: res.file.content,
-                hash: res.file.hash,
-                language: res.file.language,
-              },
-            ]
-      );
-      setActivePath(res.file.path);
-      setBannerError(null);
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Unable to open file.');
-    }
-  }, []);
+  const openFile = useCallback(
+    async (filePath: string, options?: { skipHistory?: boolean }) => {
+      const cached = fileCacheRef.current.get(filePath);
+      if (cached) {
+        setOpenTabs((prev) =>
+          prev.some((t) => t.path === cached.path)
+            ? prev
+            : [
+                ...prev,
+                {
+                  path: cached.path,
+                  content: cached.content,
+                  savedContent: cached.content,
+                  hash: cached.hash,
+                  language: cached.language,
+                },
+              ]
+        );
+        setActivePath(cached.path);
+        if (!options?.skipHistory) recordHistoryVisit(cached.path);
+        return;
+      }
+
+      try {
+        const res = await apiFetch<{ file: WorkspaceFileContent }>(
+          `/api/workspaces/files?path=${encodeURIComponent(filePath)}`
+        );
+        fileCacheRef.current.set(res.file.path, res.file);
+        setOpenTabs((prev) =>
+          prev.some((t) => t.path === res.file.path)
+            ? prev
+            : [
+                ...prev,
+                {
+                  path: res.file.path,
+                  content: res.file.content,
+                  savedContent: res.file.content,
+                  hash: res.file.hash,
+                  language: res.file.language,
+                },
+              ]
+        );
+        setActivePath(res.file.path);
+        if (!options?.skipHistory) recordHistoryVisit(res.file.path);
+        setBannerError(null);
+      } catch (err) {
+        setBannerError(err instanceof Error ? err.message : 'Unable to open file.');
+      }
+    },
+    [recordHistoryVisit]
+  );
 
   // Parallel prefetch starter files into cache on mount for instant 0ms tab switching
   useEffect(() => {
@@ -365,6 +455,7 @@ export function CloudIDE({
         )
       );
       setStatusMsg(`Saved ${res.file.path}`);
+      pushTimeline('Saved file', res.file.path);
       setBannerError(null);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to save file.');
@@ -372,19 +463,51 @@ export function CloudIDE({
     } finally {
       setSaving(false);
     }
-  }, [activeTab, isReadOnly]);
+  }, [activeTab, isReadOnly, pushTimeline]);
 
-  // Ctrl+S shortcut
+  // Auto-save when enabled in RSCode Settings
+  useEffect(() => {
+    if (!ideSettings.autoSave || !activeTab || isReadOnly || saving) return;
+    if (activeTab.content === activeTab.savedContent) return;
+    const handle = setTimeout(() => {
+      void saveActiveFile();
+    }, 1500);
+    return () => clearTimeout(handle);
+  }, [ideSettings.autoSave, activeTab, isReadOnly, saving, saveActiveFile]);
+
+  // RSCode / VS Code global keyboard shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+      const mod = e.ctrlKey || e.metaKey;
+      if (mod && e.key.toLowerCase() === 's') {
         e.preventDefault();
         void saveActiveFile();
+      } else if (mod && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setCommandCenterMode('commands');
+      } else if (mod && !e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setCommandCenterMode('files');
+      } else if (mod && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        setShowSidebar((v) => !v);
+      } else if (mod && e.key.toLowerCase() === 'j') {
+        e.preventDefault();
+        setShowBottomPanel((v) => !v);
+      } else if (mod && e.key === ',') {
+        e.preventDefault();
+        setShowSettings(true);
+      } else if (e.altKey && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        updateIdeSettings({
+          ...ideSettings,
+          wordWrap: ideSettings.wordWrap === 'on' ? 'off' : 'on',
+        });
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [saveActiveFile]);
+  }, [saveActiveFile, ideSettings, updateIdeSettings]);
 
   const loadSidePanelData = useCallback(async (tab: ActivityTab) => {
     try {
@@ -536,11 +659,44 @@ export function CloudIDE({
         body: JSON.stringify({ path, type, content: '' }),
       });
       setFiles(res.files);
+      pushTimeline(`Created ${type}`, res.entry.path);
       if (res.entry.type === 'file') {
         await openFile(res.entry.path);
       }
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Create failed.');
+    }
+  }
+
+  async function handleRenameEntry(oldPath: string, newPath: string) {
+    if (isReadOnly) return;
+    try {
+      const res = await apiFetch<{
+        renamed: { old_path: string; new_path: string };
+        files: WorkspaceFileNode[];
+      }>('/api/workspaces/files', {
+        method: 'PATCH',
+        body: JSON.stringify({ old_path: oldPath, new_path: newPath }),
+      });
+      setFiles(res.files);
+      const cached = fileCacheRef.current.get(oldPath);
+      if (cached) {
+        fileCacheRef.current.delete(oldPath);
+        fileCacheRef.current.set(res.renamed.new_path, {
+          ...cached,
+          path: res.renamed.new_path,
+        });
+      }
+      setOpenTabs((prev) =>
+        prev.map((t) =>
+          t.path === oldPath ? { ...t, path: res.renamed.new_path } : t
+        )
+      );
+      if (activePath === oldPath) setActivePath(res.renamed.new_path);
+      if (splitPath === oldPath) setSplitPath(res.renamed.new_path);
+      pushTimeline('Renamed entry', `${oldPath} → ${res.renamed.new_path}`);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Rename failed.');
     }
   }
 
@@ -553,6 +709,7 @@ export function CloudIDE({
       );
       fileCacheRef.current.delete(targetPath);
       setFiles(res.files);
+      if (splitPath === targetPath) setSplitPath(null);
       setOpenTabs((prev) => {
         const next = prev.filter((t) => t.path !== targetPath);
         if (activePath === targetPath) {
@@ -560,6 +717,7 @@ export function CloudIDE({
         }
         return next;
       });
+      pushTimeline('Deleted entry', targetPath);
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Delete failed.');
     }
@@ -575,6 +733,27 @@ export function CloudIDE({
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Search failed.');
     }
+  }
+
+  function handleReplaceInOpenTabs() {
+    if (!searchQuery || isReadOnly) return;
+    let totalReplaced = 0;
+    setOpenTabs((prev) =>
+      prev.map((tab) => {
+        if (!tab.content.includes(searchQuery)) return tab;
+        const count = tab.content.split(searchQuery).length - 1;
+        totalReplaced += count;
+        return {
+          ...tab,
+          content: tab.content.split(searchQuery).join(replaceQuery),
+        };
+      })
+    );
+    setStatusMsg(
+      totalReplaced > 0
+        ? `Replaced ${totalReplaced} occurrence(s) across open tabs`
+        : 'No matching text in open tabs'
+    );
   }
 
   async function handleRunTerminalCommand(cmd: string) {
@@ -773,38 +952,189 @@ export function CloudIDE({
     }
   }
 
+  function handleNavigateHistory(delta: -1 | 1) {
+    const nextIdx = navIndex + delta;
+    if (nextIdx < 0 || nextIdx >= navHistory.length) return;
+    const targetPath = navHistory[nextIdx];
+    if (!targetPath) return;
+    setNavIndex(nextIdx);
+    void openFile(targetPath, { skipHistory: true });
+  }
+
+  const paletteCommands: PaletteCommand[] = useMemo(
+    () => [
+      {
+        id: 'file.save',
+        category: 'File',
+        label: 'Save Active File',
+        shortcut: 'Ctrl+S',
+        action: () => void saveActiveFile(),
+      },
+      {
+        id: 'file.zip',
+        category: 'File',
+        label: 'Export Workspace as ZIP',
+        action: () =>
+          void downloadApiFile('/api/workspaces/export-zip', 'workspace-project.zip').catch(
+            (err) => setBannerError(err instanceof Error ? err.message : 'ZIP export failed.')
+          ),
+      },
+      {
+        id: 'run.active',
+        category: 'Run',
+        label: 'Execute Active File',
+        action: () => void handleRunActiveFile(),
+      },
+      {
+        id: 'view.sidebar',
+        category: 'View',
+        label: 'Toggle Primary Side Bar',
+        shortcut: 'Ctrl+B',
+        action: () => setShowSidebar((v) => !v),
+      },
+      {
+        id: 'view.panel',
+        category: 'View',
+        label: 'Toggle Bottom Panel',
+        shortcut: 'Ctrl+J',
+        action: () => setShowBottomPanel((v) => !v),
+      },
+      {
+        id: 'view.terminal',
+        category: 'Terminal',
+        label: 'Focus Integrated Terminal',
+        action: () => {
+          setShowBottomPanel(true);
+          setBottomTab('terminal');
+        },
+      },
+      {
+        id: 'view.problems',
+        category: 'View',
+        label: 'Focus Problems Diagnostics',
+        action: () => {
+          setShowBottomPanel(true);
+          setBottomTab('problems');
+        },
+      },
+      {
+        id: 'view.split',
+        category: 'View',
+        label: splitPath ? 'Close Split Editor' : 'Split Editor Right',
+        action: () => setSplitPath((prev) => (prev ? null : activeTab?.path ?? null)),
+      },
+      {
+        id: 'view.preview',
+        category: 'View',
+        label: 'Toggle Live Web Preview',
+        action: () => setShowPreview((v) => !v),
+      },
+      {
+        id: 'view.ai',
+        category: 'View',
+        label: 'Toggle Right-Side AI Agent',
+        action: () => setShowAIAgent((v) => !v),
+      },
+      {
+        id: 'editor.wordWrap',
+        category: 'Editor',
+        label: 'Toggle Word Wrap',
+        shortcut: 'Alt+Z',
+        action: () =>
+          updateIdeSettings({
+            ...ideSettings,
+            wordWrap: ideSettings.wordWrap === 'on' ? 'off' : 'on',
+          }),
+      },
+      {
+        id: 'editor.minimap',
+        category: 'Editor',
+        label: 'Toggle Minimap',
+        action: () =>
+          updateIdeSettings({ ...ideSettings, minimap: !ideSettings.minimap }),
+      },
+      {
+        id: 'preferences.settings',
+        category: 'Preferences',
+        label: 'Open Workbench Settings',
+        shortcut: 'Ctrl+,',
+        action: () => setShowSettings(true),
+      },
+      {
+        id: 'git.refresh',
+        category: 'Git',
+        label: 'Refresh Source Control Status',
+        action: () => {
+          setActivityTab('git');
+          setShowSidebar(true);
+          void loadSidePanelData('git');
+        },
+      },
+    ],
+    [
+      saveActiveFile,
+      splitPath,
+      activeTab,
+      ideSettings,
+      updateIdeSettings,
+      loadSidePanelData,
+    ]
+  );
+
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#1e1e1e] text-[#cccccc]">
-      {/* Top VS Code Title & Menu Bar */}
-      <header className="flex h-9 shrink-0 items-center justify-between border-b border-[#252526] bg-[#323233] px-3 text-[12px]">
-        <div className="flex items-center gap-3">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#181818] text-[#cccccc]">
+      {/* Authentic RSCode Dark Modern Title Bar + Command Center */}
+      <header className="flex h-9 shrink-0 items-center justify-between border-b border-[#2b2b2b] bg-[#181818] px-3 text-[12px]">
+        <div className="flex items-center gap-2">
           <Link
             href="/participant/workspace"
-            className="inline-flex items-center gap-1.5 rounded px-2 py-1 text-[11px] font-medium text-[#e0e0e0] hover:bg-[#464647]"
+            className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-[#cccccc] hover:bg-[#2a2d2e] hover:text-white"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            Back to Launcher
+            <span className="hidden sm:inline">Launcher</span>
           </Link>
 
-          <div className="hidden items-center gap-3 text-[11px] text-[#cccccc] md:flex">
+          {/* RSCode Navigation History Arrows (Go Back / Forward) */}
+          <div className="flex items-center gap-0.5 text-[#858585]">
+            <button
+              type="button"
+              disabled={navIndex <= 0}
+              onClick={() => handleNavigateHistory(-1)}
+              title="Go Back"
+              className="rounded p-1 hover:bg-[#2a2d2e] hover:text-white disabled:opacity-35"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              disabled={navIndex < 0 || navIndex >= navHistory.length - 1}
+              onClick={() => handleNavigateHistory(1)}
+              title="Go Forward"
+              className="rounded p-1 hover:bg-[#2a2d2e] hover:text-white disabled:opacity-35"
+            >
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="hidden items-center gap-1 text-[11px] text-[#cccccc] lg:flex">
             <button
               type="button"
               onClick={() => void saveActiveFile()}
-              className="rounded px-1.5 py-0.5 hover:bg-[#464647]"
+              className="rounded px-1.5 py-0.5 hover:bg-[#2a2d2e]"
             >
               File
             </button>
             <button
               type="button"
               onClick={() => setShowSidebar((v) => !v)}
-              className="rounded px-1.5 py-0.5 hover:bg-[#464647]"
+              className="rounded px-1.5 py-0.5 hover:bg-[#2a2d2e]"
             >
               View
             </button>
             <button
               type="button"
               onClick={() => void handleRunActiveFile()}
-              className="rounded px-1.5 py-0.5 hover:bg-[#464647]"
+              className="rounded px-1.5 py-0.5 hover:bg-[#2a2d2e]"
             >
               Run
             </button>
@@ -814,7 +1144,7 @@ export function CloudIDE({
                 setShowBottomPanel(true);
                 setBottomTab('terminal');
               }}
-              className="rounded px-1.5 py-0.5 hover:bg-[#464647]"
+              className="rounded px-1.5 py-0.5 hover:bg-[#2a2d2e]"
             >
               Terminal
             </button>
@@ -830,7 +1160,7 @@ export function CloudIDE({
                 setPendingTemplate(next);
               }
             }}
-            className="rounded border border-[#454545] bg-[#252526] px-2 py-0.5 text-[11px] text-[#7dd3fc] focus:outline-none disabled:opacity-50"
+            className="rounded border border-[#3c3c3c] bg-[#222222] px-2 py-0.5 text-[11px] text-[#7dd3fc] focus:outline-none disabled:opacity-50"
           >
             {TEMPLATE_OPTIONS.map((opt) => (
               <option key={opt.value} value={opt.value}>
@@ -840,17 +1170,78 @@ export function CloudIDE({
           </select>
         </div>
 
-        <div className="hidden text-[11px] text-[#cccccc] lg:block">
-          {activeTab ? `${activeTab.path} — ` : ''}
-          Team Workspace ({workspace.storage_id})
+        {/* Center RSCode Command Center Search Pill (Ctrl+P / Ctrl+Shift+P) */}
+        <div className="hidden max-w-md flex-1 items-center justify-center gap-1 px-3 md:flex">
+          <button
+            type="button"
+            onClick={() => setCommandCenterMode('files')}
+            title="Quick Open File (Ctrl+P)"
+            className="flex h-6 w-full max-w-sm items-center justify-center gap-2 rounded-md border border-[#3c3c3c] bg-[#222222] px-3 text-[11px] text-[#9d9d9d] transition hover:border-[#4c4c4c] hover:bg-[#2a2a2a] hover:text-[#cccccc]"
+          >
+            <Search className="h-3 w-3 shrink-0" />
+            <span className="truncate">
+              {activeTab ? `${activeTab.path} — ` : ''}
+              {workspace.storage_id} (Ctrl+P)
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommandCenterMode('commands')}
+            title="Command Palette (Ctrl+Shift+P)"
+            className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md border border-[#3c3c3c] bg-[#222222] text-[#9d9d9d] hover:bg-[#2a2a2a] hover:text-white"
+          >
+            <Command className="h-3 w-3" />
+          </button>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           {timer?.stage_number ? (
             <div className="hidden scale-90 xl:block">
               <ServerCountdown timer={timer} />
             </div>
           ) : null}
+
+          {/* RSCode Top-Right Layout Controls (Primary Sidebar, Panel, Secondary AI Agent, Settings) */}
+          <div className="hidden items-center gap-0.5 border-r border-[#2b2b2b] pr-1.5 sm:flex">
+            <button
+              type="button"
+              onClick={() => setShowSidebar((v) => !v)}
+              title="Toggle Primary Side Bar (Ctrl+B)"
+              className={`rounded p-1 hover:bg-[#2a2d2e] ${
+                showSidebar ? 'text-white' : 'text-[#858585]'
+              }`}
+            >
+              <PanelLeft className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBottomPanel((v) => !v)}
+              title="Toggle Panel (Ctrl+J)"
+              className={`rounded p-1 hover:bg-[#2a2d2e] ${
+                showBottomPanel ? 'text-white' : 'text-[#858585]'
+              }`}
+            >
+              <PanelBottom className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowAIAgent((v) => !v)}
+              title="Toggle AI Agent Secondary Bar"
+              className={`rounded p-1 hover:bg-[#2a2d2e] ${
+                showAIAgent ? 'text-[#4fc1ff]' : 'text-[#858585]'
+              }`}
+            >
+              <PanelRight className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowSettings(true)}
+              title="Workbench Settings (Ctrl+,)"
+              className="rounded p-1 text-[#858585] hover:bg-[#2a2d2e] hover:text-white"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          </div>
 
           <button
             type="button"
@@ -860,7 +1251,7 @@ export function CloudIDE({
                   setBannerError(err instanceof Error ? err.message : 'ZIP export failed.')
               );
             }}
-            className="inline-flex items-center gap-1 rounded border border-[#454545] bg-[#252526] px-2 py-0.5 text-[11px] hover:bg-[#3c3c3c]"
+            className="inline-flex items-center gap-1 rounded border border-[#3c3c3c] bg-[#222222] px-2 py-0.5 text-[11px] hover:bg-[#2a2d2e]"
           >
             <Download className="h-3 w-3" />
             ZIP
@@ -909,13 +1300,13 @@ export function CloudIDE({
 
       {/* Workbench Area */}
       <div className="flex flex-1 min-h-0">
-        {/* Authentic VS Code Activity Bar (#333333) */}
-        <div className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-[#252526] bg-[#333333] py-2">
+        {/* Authentic RSCode Dark Modern Activity Bar (#181818) */}
+        <div className="flex w-12 shrink-0 flex-col items-center justify-between border-r border-[#2b2b2b] bg-[#181818] py-2">
           <div className="flex w-full flex-col items-center gap-1">
             {(
               [
                 { id: 'explorer', icon: FileCode2, label: 'Explorer (Files)' },
-                { id: 'search', icon: Search, label: 'Search' },
+                { id: 'search', icon: Search, label: 'Search & Replace' },
                 { id: 'git', icon: GitBranch, label: 'Source Control' },
                 { id: 'database', icon: Database, label: 'Databases' },
               ] as const
@@ -940,11 +1331,11 @@ export function CloudIDE({
                   }`}
                 >
                   {active ? (
-                    <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-white" />
+                    <span className="absolute left-0 top-1.5 bottom-1.5 w-[2px] bg-[#0078d4]" />
                   ) : null}
                   <Icon className="h-5 w-5" />
                   {item.id === 'git' && (gitInfo?.changes.length ?? 0) > 0 ? (
-                    <span className="absolute right-2 bottom-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[#007acc] px-1 text-[9px] font-bold text-white">
+                    <span className="absolute right-2 bottom-2 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-[#0078d4] px-1 text-[9px] font-bold text-white">
                       {gitInfo!.changes.length}
                     </span>
                   ) : null}
@@ -963,8 +1354,8 @@ export function CloudIDE({
             </Link>
             <button
               type="button"
-              title="Toggle Bottom Panel"
-              onClick={() => setShowBottomPanel((v) => !v)}
+              title="RSCode Settings (Ctrl+,)"
+              onClick={() => setShowSettings(true)}
               className="hover:text-white"
             >
               <Settings className="h-5 w-5" />
@@ -972,9 +1363,9 @@ export function CloudIDE({
           </div>
         </div>
 
-        {/* Left Sidebar (#252526) */}
+        {/* Left Sidebar (#181818) */}
         {showSidebar ? (
-          <aside className="w-60 shrink-0 overflow-hidden border-r border-[#1e1e1e] bg-[#252526]">
+          <aside className="w-60 shrink-0 overflow-hidden border-r border-[#2b2b2b] bg-[#181818]">
             {activityTab === 'explorer' ? (
               <ExplorerSidebar
                 workspaceLabel={workspace.runtime_template}
@@ -986,9 +1377,11 @@ export function CloudIDE({
                 activePath={activePath}
                 dirtyPaths={dirtyPaths}
                 outlineSymbols={outlineSymbols}
+                timelineEntries={timelineEntries}
                 isReadOnly={isReadOnly}
                 onOpenFile={(p) => void openFile(p)}
                 onCloseTab={(p) => {
+                  if (splitPath === p) setSplitPath(null);
                   setOpenTabs((prev) => {
                     const next = prev.filter((t) => t.path !== p);
                     if (activePath === p) {
@@ -998,6 +1391,7 @@ export function CloudIDE({
                   });
                 }}
                 onCreateEntry={handleCreateEntry}
+                onRenameEntry={handleRenameEntry}
                 onDeleteEntry={handleDeleteEntry}
                 onJumpToLine={(line) => {
                   editorRef.current?.revealLineInCenter(line);
@@ -1008,24 +1402,43 @@ export function CloudIDE({
             ) : activityTab === 'search' ? (
               <div className="space-y-3 p-3 text-xs">
                 <p className="text-[11px] font-semibold uppercase tracking-wider text-[#bbbbbb]">
-                  Search
+                  Search &amp; Replace
                 </p>
-                <form onSubmit={handleSearch} className="flex gap-1">
-                  <input
-                    type="text"
-                    placeholder="Search files..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    className="flex-1 rounded border border-[#3c3c3c] bg-[#1e1e1e] px-2 py-1 text-xs text-white focus:border-[#007acc] focus:outline-none"
-                  />
-                  <button
-                    type="submit"
-                    className="rounded bg-[#0e639c] px-2 py-1 text-xs text-white"
-                  >
-                    Go
-                  </button>
+                <form onSubmit={handleSearch} className="space-y-1.5">
+                  <div className="flex gap-1">
+                    <input
+                      type="text"
+                      placeholder="Search in workspace..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      className="flex-1 rounded border border-[#3c3c3c] bg-[#1f1f1f] px-2 py-1 text-xs text-white focus:border-[#0078d4] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      className="rounded bg-[#0078d4] px-2 py-1 text-xs text-white hover:bg-[#1a8ae0]"
+                    >
+                      Find
+                    </button>
+                  </div>
+                  <div className="flex gap-1">
+                    <input
+                      type="text"
+                      placeholder="Replace in open tabs..."
+                      value={replaceQuery}
+                      onChange={(e) => setReplaceQuery(e.target.value)}
+                      className="flex-1 rounded border border-[#3c3c3c] bg-[#1f1f1f] px-2 py-1 text-xs text-white focus:border-[#0078d4] focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      disabled={!searchQuery || isReadOnly}
+                      onClick={handleReplaceInOpenTabs}
+                      className="rounded border border-[#3c3c3c] bg-[#252526] px-2 py-1 text-xs text-[#cccccc] hover:bg-[#2a2d2e] disabled:opacity-40"
+                    >
+                      Replace
+                    </button>
+                  </div>
                 </form>
-                <div className="space-y-1">
+                <div className="space-y-1 overflow-y-auto max-h-96">
                   {searchMatches.map((m, idx) => (
                     <button
                       key={`${m.path}-${m.line}-${idx}`}
@@ -1125,8 +1538,8 @@ export function CloudIDE({
 
         {/* Center Editor + Preview + Bottom Panel */}
         <div className="flex flex-1 flex-col min-w-0">
-          {/* VS Code Editor Tabs + Top-Right Action Icons (▶ Run, Split Preview, AI Agent, Save) */}
-          <div className="flex h-9 shrink-0 items-center justify-between bg-[#252526]">
+          {/* RSCode Dark Modern Editor Tabs + Top-Right Action Icons */}
+          <div className="flex h-9 shrink-0 items-center justify-between border-b border-[#2b2b2b] bg-[#181818]">
             <div className="flex h-full items-center overflow-x-auto">
               {openTabs.map((tab) => {
                 const dirty = tab.content !== tab.savedContent;
@@ -1135,10 +1548,10 @@ export function CloudIDE({
                   <div
                     key={tab.path}
                     onClick={() => setActivePath(tab.path)}
-                    className={`group flex h-full cursor-pointer items-center gap-2 border-r border-[#1e1e1e] px-3 text-[12px] ${
+                    className={`group relative flex h-full cursor-pointer items-center gap-2 border-r border-[#2b2b2b] px-3 text-[12px] ${
                       isActive
-                        ? 'bg-[#1e1e1e] text-white'
-                        : 'bg-[#2d2d2d] text-[#969696] hover:bg-[#2a2d2e]'
+                        ? 'border-t-2 border-t-[#0078d4] bg-[#1f1f1f] text-white'
+                        : 'bg-[#181818] text-[#9d9d9d] hover:bg-[#1f1f1f]/70'
                     }`}
                   >
                     <FileTypeBadge name={tab.path} />
@@ -1152,6 +1565,7 @@ export function CloudIDE({
                       type="button"
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (splitPath === tab.path) setSplitPath(null);
                         setOpenTabs((prev) => {
                           const next = prev.filter((t) => t.path !== tab.path);
                           if (isActive) {
@@ -1160,7 +1574,7 @@ export function CloudIDE({
                           return next;
                         });
                       }}
-                      className="rounded p-0.5 opacity-70 hover:bg-[#464647] hover:text-white"
+                      className="rounded p-0.5 opacity-70 hover:bg-[#3c3c3c] hover:text-white"
                     >
                       <X className="h-3 w-3" />
                     </button>
@@ -1169,24 +1583,37 @@ export function CloudIDE({
               })}
             </div>
 
-            {/* Editor Top-Right Controls (matching reference screenshots!) */}
+            {/* Editor Top-Right Controls */}
             <div className="flex items-center gap-1 px-2 text-[#cccccc]">
               <button
                 type="button"
                 title="Run Active File"
                 disabled={!activeTab || isReadOnly || runningCmd}
                 onClick={() => void handleRunActiveFile()}
-                className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-emerald-400 hover:bg-[#3c3c3c] disabled:opacity-40"
+                className="inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium text-emerald-400 hover:bg-[#2a2d2e] disabled:opacity-40"
               >
                 <Play className="h-3.5 w-3.5" />
                 Run
               </button>
               <button
                 type="button"
+                title="Split Editor Right"
+                disabled={!activeTab}
+                onClick={() =>
+                  setSplitPath((prev) => (prev ? null : activeTab?.path ?? null))
+                }
+                className={`rounded p-1.5 hover:bg-[#2a2d2e] disabled:opacity-40 ${
+                  splitPath ? 'text-[#4fc1ff]' : ''
+                }`}
+              >
+                <SplitSquareHorizontal className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
                 title="Save (Ctrl+S)"
                 disabled={!activeTab || isReadOnly || saving}
                 onClick={() => void saveActiveFile()}
-                className="rounded p-1.5 hover:bg-[#3c3c3c] disabled:opacity-40"
+                className="rounded p-1.5 hover:bg-[#2a2d2e] disabled:opacity-40"
               >
                 <Save className="h-3.5 w-3.5" />
               </button>
@@ -1194,8 +1621,8 @@ export function CloudIDE({
                 type="button"
                 title="Toggle Live Preview Split"
                 onClick={() => setShowPreview((v) => !v)}
-                className={`rounded p-1.5 hover:bg-[#3c3c3c] ${
-                  showPreview ? 'text-[#38bdf8]' : ''
+                className={`rounded p-1.5 hover:bg-[#2a2d2e] ${
+                  showPreview ? 'text-[#4fc1ff]' : ''
                 }`}
               >
                 <Columns2 className="h-3.5 w-3.5" />
@@ -1204,8 +1631,8 @@ export function CloudIDE({
                 type="button"
                 title="Toggle Terminal Panel"
                 onClick={() => setShowBottomPanel((v) => !v)}
-                className={`rounded p-1.5 hover:bg-[#3c3c3c] ${
-                  showBottomPanel ? 'text-[#38bdf8]' : ''
+                className={`rounded p-1.5 hover:bg-[#2a2d2e] ${
+                  showBottomPanel ? 'text-[#4fc1ff]' : ''
                 }`}
               >
                 <PanelBottom className="h-3.5 w-3.5" />
@@ -1214,8 +1641,8 @@ export function CloudIDE({
                 type="button"
                 title="Toggle Right-Side AI Agent"
                 onClick={() => setShowAIAgent((v) => !v)}
-                className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium hover:bg-[#3c3c3c] ${
-                  showAIAgent ? 'bg-[#0e639c] text-white' : 'text-[#cccccc]'
+                className={`inline-flex items-center gap-1 rounded px-2 py-1 text-[11px] font-medium hover:bg-[#2a2d2e] ${
+                  showAIAgent ? 'bg-[#0078d4] text-white' : 'text-[#cccccc]'
                 }`}
               >
                 <Bot className="h-3.5 w-3.5" />
@@ -1224,9 +1651,9 @@ export function CloudIDE({
             </div>
           </div>
 
-          {/* Breadcrumbs Bar (exact VS Code detail) */}
+          {/* Breadcrumbs Bar */}
           {activeTab ? (
-            <div className="flex h-6 shrink-0 items-center gap-1 border-b border-[#252526] bg-[#1e1e1e] px-3 text-[11px] text-[#858585]">
+            <div className="flex h-6 shrink-0 items-center gap-1 border-b border-[#2b2b2b] bg-[#1f1f1f] px-3 text-[11px] text-[#858585]">
               {activeTab.path.split('/').map((seg, idx, arr) => (
                 <React.Fragment key={`${seg}-${idx}`}>
                   {idx > 0 ? <ChevronRight className="h-3 w-3" /> : null}
@@ -1248,31 +1675,62 @@ export function CloudIDE({
             </div>
           ) : null}
 
-          {/* Monaco Editor + Instant Live Preview */}
+          {/* Monaco Editor (+ Optional Split Editor Group + Instant Live Preview) */}
           <div className="flex flex-1 min-h-0">
-            <div className="flex-1 min-w-0 bg-[#1e1e1e]">
+            <div className="flex-1 min-w-0 bg-[#1f1f1f]">
               {activeTab ? (
                 <MonacoEditor
                   height="100%"
-                  theme="vs-dark"
+                  theme="rscode-dark-modern"
                   language={activeTab.language}
                   value={activeTab.content}
+                  beforeMount={(monaco) => {
+                    monaco.editor.defineTheme('rscode-dark-modern', {
+                      base: 'vs-dark',
+                      inherit: true,
+                      rules: [],
+                      colors: {
+                        'editor.background': '#1f1f1f',
+                        'editorGutter.background': '#1f1f1f',
+                        'editorLineHighlightBackground': '#2a2d2e44',
+                        'editor.selectionBackground': '#264f78',
+                        'editorWidget.background': '#252526',
+                        'editorWidget.border': '#3c3c3c',
+                      },
+                    });
+                  }}
                   loading={
-                    <div className="flex h-full items-center justify-center bg-[#1e1e1e] text-xs text-[#858585]">
-                      Initializing Monaco Editor...
+                    <div className="flex h-full items-center justify-center bg-[#1f1f1f] text-xs text-[#858585]">
+                      Initializing RSCode Editor...
                     </div>
                   }
                   options={{
                     readOnly: isReadOnly,
-                    minimap: { enabled: true },
-                    fontSize: 13,
-                    tabSize: 2,
+                    minimap: { enabled: ideSettings.minimap },
+                    fontSize: ideSettings.fontSize,
+                    tabSize: ideSettings.tabSize,
+                    wordWrap: ideSettings.wordWrap,
+                    lineNumbers: ideSettings.lineNumbers,
                     smoothScrolling: true,
                     cursorBlinking: 'smooth',
                     renderLineHighlight: 'all',
                     bracketPairColorization: { enabled: true },
                     automaticLayout: true,
                     scrollBeyondLastLine: false,
+                  }}
+                  onValidate={(markers) => {
+                    const currentPath = activeTab.path;
+                    const mapped: ProblemMarker[] = markers.map((m) => ({
+                      file: currentPath,
+                      message: m.message,
+                      severity: m.severity >= 8 ? 'error' : 'warning',
+                      startLineNumber: m.startLineNumber,
+                      startColumn: m.startColumn,
+                    }));
+                    setProblemsByFile((prev) => ({
+                      ...prev,
+                      [currentPath]: mapped,
+                    }));
                   }}
                   onMount={(editor) => {
                     editorRef.current = editor;
@@ -1293,11 +1751,75 @@ export function CloudIDE({
                   }}
                 />
               ) : (
-                <div className="flex h-full flex-col items-center justify-center gap-2 text-xs text-[#858585]">
-                  <p>Select a file from Explorer or create a new file.</p>
+                <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-[#858585]">
+                  <p>Select a file from Explorer or press Ctrl+P to Quick Open.</p>
+                  <button
+                    type="button"
+                    onClick={() => setCommandCenterMode('files')}
+                    className="rounded border border-[#3c3c3c] bg-[#222222] px-3 py-1 text-xs text-[#cccccc] hover:bg-[#2a2d2e]"
+                  >
+                    Quick Open File (Ctrl+P)
+                  </button>
                 </div>
               )}
             </div>
+
+            {/* RSCode Secondary Split Editor Pane */}
+            {splitTab ? (
+              <div className="flex w-[44%] flex-col border-l border-[#2b2b2b] bg-[#1f1f1f]">
+                <div className="flex h-7 shrink-0 items-center justify-between border-b border-[#2b2b2b] bg-[#181818] px-2 text-[11px]">
+                  <div className="flex items-center gap-1.5">
+                    <FileTypeBadge name={splitTab.path} />
+                    <select
+                      aria-label="Select split file"
+                      value={splitTab.path}
+                      onChange={(e) => setSplitPath(e.target.value)}
+                      className="bg-transparent text-[#cccccc] focus:outline-none"
+                    >
+                      {openTabs.map((t) => (
+                        <option key={t.path} value={t.path} className="bg-[#181818]">
+                          {t.path}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setSplitPath(null)}
+                    title="Close Split Editor"
+                    className="rounded p-0.5 text-[#858585] hover:bg-[#2a2d2e] hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="flex-1 min-h-0">
+                  <MonacoEditor
+                    height="100%"
+                    theme="rscode-dark-modern"
+                    language={splitTab.language}
+                    value={splitTab.content}
+                    options={{
+                      readOnly: isReadOnly,
+                      minimap: { enabled: false },
+                      fontSize: ideSettings.fontSize,
+                      tabSize: ideSettings.tabSize,
+                      wordWrap: ideSettings.wordWrap,
+                      lineNumbers: ideSettings.lineNumbers,
+                      automaticLayout: true,
+                      scrollBeyondLastLine: false,
+                    }}
+                    onChange={(value) => {
+                      const nextVal = value ?? '';
+                      setOpenTabs((prev) =>
+                        prev.map((t) =>
+                          t.path === splitTab.path ? { ...t, content: nextVal } : t
+                        )
+                      );
+                    }}
+                  />
+                </div>
+              </div>
+            ) : null}
 
             {showPreview ? (
               <div className="flex w-[38%] flex-col border-l border-[#2b2b2b] bg-white">
@@ -1437,6 +1959,19 @@ export function CloudIDE({
                 );
               }}
               outputLogs={outputLogs}
+              problems={allProblems}
+              onOpenProblem={(p) => {
+                void openFile(p.file).then(() => {
+                  setTimeout(() => {
+                    editorRef.current?.revealLineInCenter(p.startLineNumber);
+                    editorRef.current?.setPosition({
+                      lineNumber: p.startLineNumber,
+                      column: p.startColumn,
+                    });
+                    editorRef.current?.focus();
+                  }, 50);
+                });
+              }}
               runtimes={runtimes}
               workspacePaths={allWorkspacePaths}
               statusMsg={statusMsg}
@@ -1464,25 +1999,76 @@ export function CloudIDE({
         ) : null}
       </div>
 
-      {/* Authentic VS Code Blue Status Bar (#007acc) */}
-      <footer className="flex h-6 shrink-0 items-center justify-between bg-[#007acc] px-3 text-[11px] text-white">
+      {/* Authentic RSCode Dark Modern Status Bar (#181818) */}
+      <footer className="flex h-6 shrink-0 items-center justify-between border-t border-[#2b2b2b] bg-[#181818] px-3 text-[11px] text-[#cccccc]">
         <div className="flex items-center gap-4">
-          <span className="inline-flex items-center gap-1 font-medium">
-            <GitBranch className="h-3 w-3" /> {gitInfo?.branch ?? 'main'}
-          </span>
-          <span>⊗ 0 ⚠ 0</span>
-          <span className="hidden sm:inline">{statusMsg}</span>
+          <button
+            type="button"
+            onClick={() => {
+              setActivityTab('git');
+              setShowSidebar(true);
+            }}
+            className="inline-flex items-center gap-1 font-medium hover:text-white"
+          >
+            <GitBranch className="h-3 w-3 text-[#4fc1ff]" /> {gitInfo?.branch ?? 'main'}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setShowBottomPanel(true);
+              setBottomTab('problems');
+            }}
+            className="inline-flex items-center gap-1.5 hover:text-white"
+            title="Show Problems"
+          >
+            <span className={errorCount > 0 ? 'text-[#f14c4c]' : ''}>
+              ⊗ {errorCount}
+            </span>
+            <span className={warningCount > 0 ? 'text-[#cca700]' : ''}>
+              ⚠ {warningCount}
+            </span>
+          </button>
+          <span className="hidden text-[#858585] sm:inline">{statusMsg}</span>
         </div>
         <div className="flex items-center gap-4">
           <span>
             Ln {cursorPos.line}, Col {cursorPos.column}
           </span>
-          <span className="hidden sm:inline">Spaces: 2</span>
+          <button
+            type="button"
+            onClick={() =>
+              updateIdeSettings({
+                ...ideSettings,
+                tabSize: ideSettings.tabSize === 2 ? 4 : 2,
+              })
+            }
+            className="hidden hover:text-white sm:inline"
+            title="Click to toggle Tab Size"
+          >
+            Spaces: {ideSettings.tabSize}
+          </button>
           <span className="hidden sm:inline">UTF-8</span>
           <span className="hidden sm:inline">LF</span>
           <span className="uppercase">{activeTab?.language ?? 'plaintext'}</span>
         </div>
       </footer>
+
+      <CommandCenterModal
+        open={commandCenterMode !== null}
+        initialMode={commandCenterMode ?? 'files'}
+        files={allWorkspacePaths}
+        commands={paletteCommands}
+        onSelectFile={(p) => void openFile(p)}
+        onClose={() => setCommandCenterMode(null)}
+      />
+
+      <IdeSettingsModal
+        open={showSettings}
+        settings={ideSettings}
+        onChange={updateIdeSettings}
+        onReset={() => updateIdeSettings(DEFAULT_IDE_SETTINGS)}
+        onClose={() => setShowSettings(false)}
+      />
 
       <ConfirmDialog
         open={Boolean(pendingTemplate)}

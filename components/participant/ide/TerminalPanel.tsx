@@ -2,6 +2,8 @@
 
 import React, { useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
+  AlertTriangle,
   ChevronDown,
   ChevronUp,
   Eraser,
@@ -12,6 +14,14 @@ import {
 } from 'lucide-react';
 
 export type BottomTab = 'problems' | 'output' | 'debug' | 'terminal';
+
+export interface ProblemMarker {
+  file: string;
+  message: string;
+  severity: 'error' | 'warning';
+  startLineNumber: number;
+  startColumn: number;
+}
 
 export type TerminalProfile =
   | 'bash'
@@ -163,6 +173,8 @@ export function TerminalPanel({
   onRunCommand,
   onAppendLocalEntry,
   outputLogs,
+  problems,
+  onOpenProblem,
   runtimes,
   workspacePaths,
   statusMsg,
@@ -183,6 +195,8 @@ export function TerminalPanel({
   onRunCommand: (cmd: string) => Promise<void>;
   onAppendLocalEntry: (entry: Omit<TerminalEntry, 'id'>) => void;
   outputLogs: OutputRunEntry[];
+  problems: ProblemMarker[];
+  onOpenProblem: (problem: ProblemMarker) => void;
   runtimes: TerminalRuntimeInfo[];
   workspacePaths: string[];
   statusMsg: string;
@@ -316,11 +330,11 @@ export function TerminalPanel({
 
   return (
     <div
-      className={`flex shrink-0 flex-col border-t border-[#2b2b2b] bg-[#1e1e1e] ${
+      className={`flex shrink-0 flex-col border-t border-[#2b2b2b] bg-[#181818] ${
         maximized ? 'h-80' : 'h-56'
       }`}
     >
-      {/* Panel Header Tabs (Exact VS Code layout) */}
+      {/* Panel Header Tabs (Exact RSCode / VS Code layout) */}
       <div className="flex items-center justify-between border-b border-[#2b2b2b] px-3 py-1">
         <div className="flex items-center gap-5 text-[11px] font-medium uppercase tracking-wider">
           <button
@@ -328,13 +342,19 @@ export function TerminalPanel({
             onClick={() => onSelectTab('problems')}
             className={`flex items-center gap-1.5 py-1 ${
               activeTab === 'problems'
-                ? 'border-b border-[#e7e7e7] text-white'
+                ? 'border-b border-[#0078d4] text-white'
                 : 'text-[#858585] hover:text-[#cccccc]'
             }`}
           >
             <span>Problems</span>
-            <span className="rounded-full bg-[#333333] px-1.5 text-[10px] text-[#cccccc]">
-              0
+            <span
+              className={`rounded-full px-1.5 text-[10px] ${
+                problems.length > 0
+                  ? 'bg-[#3c3c3c] text-white'
+                  : 'bg-[#2a2a2a] text-[#cccccc]'
+              }`}
+            >
+              {problems.length}
             </span>
           </button>
 
@@ -573,7 +593,7 @@ export function TerminalPanel({
           </div>
 
           {/* VS Code Right-Side Session Switcher Rail */}
-          <div className="hidden w-36 shrink-0 flex-col border-l border-[#2b2b2b] bg-[#252526] py-1 md:flex">
+          <div className="hidden w-36 shrink-0 flex-col border-l border-[#2b2b2b] bg-[#181818] py-1 md:flex">
             {terminalSessions.map((session, idx) => {
               const isSelected = session.id === activeSession?.id;
               return (
@@ -649,8 +669,33 @@ export function TerminalPanel({
           Debug Console attached to isolated team sandbox. Status: {statusMsg}
         </div>
       ) : (
-        <div className="flex-1 overflow-y-auto px-3 py-2 text-[12px] text-[#858585]">
-          No problems have been detected in the workspace.
+        <div className="flex-1 overflow-y-auto px-3 py-2 text-[12px]">
+          {problems.length === 0 ? (
+            <p className="text-[#858585]">No problems have been detected in the workspace.</p>
+          ) : (
+            <div className="space-y-1">
+              {problems.map((p, idx) => (
+                <button
+                  key={`${p.file}-${p.startLineNumber}-${p.startColumn}-${idx}`}
+                  type="button"
+                  onClick={() => onOpenProblem(p)}
+                  className="flex w-full items-center justify-between rounded px-2 py-1 text-left hover:bg-[#2a2d2e]"
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    {p.severity === 'error' ? (
+                      <AlertCircle className="h-3.5 w-3.5 shrink-0 text-[#f14c4c]" />
+                    ) : (
+                      <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-[#cca700]" />
+                    )}
+                    <span className="truncate text-[#cccccc]">{p.message}</span>
+                  </span>
+                  <span className="ml-3 shrink-0 font-mono text-[11px] text-[#858585]">
+                    {p.file} [{p.startLineNumber}, {p.startColumn}]
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       )}
     </div>
