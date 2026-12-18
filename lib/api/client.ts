@@ -3,8 +3,11 @@ import type { ApiResult } from '@/types';
 const TOKEN_STORAGE_KEY = 'hackathon_access_token';
 
 export function getApiBaseUrl(): string {
-  const raw = process.env.NEXT_PUBLIC_API_BASE_URL ?? 'http://localhost:4000';
-  return raw.replace(/\/+$/, '');
+  const raw = (process.env.NEXT_PUBLIC_API_BASE_URL ?? '').trim();
+  if (!raw) return 'http://localhost:4000';
+  const withProtocol =
+    raw.startsWith('http://') || raw.startsWith('https://') ? raw : `https://${raw}`;
+  return withProtocol.replace(/\/+$/, '');
 }
 
 export function buildApiUrl(path: string): string {
@@ -46,15 +49,25 @@ export async function apiFetch<T>(
   options?: RequestInit
 ): Promise<T> {
   const token = getAccessToken();
-  const response = await fetch(buildApiUrl(path), {
-    ...options,
-    credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(options?.headers ?? {}),
-    },
-  });
+  const targetUrl = buildApiUrl(path);
+  let response: Response;
+  try {
+    response = await fetch(targetUrl, {
+      ...options,
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(options?.headers ?? {}),
+      },
+    });
+  } catch {
+    const pageOrigin =
+      typeof window !== 'undefined' ? window.location.origin : 'this site';
+    throw new Error(
+      `Cannot reach Backend API (${targetUrl}). Ensure your Render backend is live, NEXT_PUBLIC_API_BASE_URL is set on Vercel (and redeployed), and backend FRONTEND_ORIGINS includes ${pageOrigin}.`
+    );
+  }
 
   const rawText = await response.text();
   let payload: ApiResult<T> | null = null;
